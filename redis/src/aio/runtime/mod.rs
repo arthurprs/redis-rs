@@ -109,22 +109,26 @@ pub fn prefer_tokio() -> Result<(), RedisError> {
 
 impl Runtime {
     pub(crate) fn locate() -> Self {
-        cfg_select! {
-            all(feature = "tokio-comp", feature = "smol-comp") => {
-                if let Some(runtime) = CHOSEN_RUNTIME.get() {
-                    *runtime
-                } else if ::tokio::runtime::Handle::try_current().is_ok() {
-                    Self::Tokio
-                } else {
-                    Self::Smol
-                }
-            }
-            feature = "tokio-comp" => Self::Tokio,
-            feature = "smol-comp" => Self::Smol,
-            _ => {
-                compile_error!("tokio-comp or smol-comp features required for aio feature")
+        #[cfg(all(feature = "tokio-comp", feature = "smol-comp"))]
+        {
+            if let Some(runtime) = CHOSEN_RUNTIME.get() {
+                *runtime
+            } else if ::tokio::runtime::Handle::try_current().is_ok() {
+                Self::Tokio
+            } else {
+                Self::Smol
             }
         }
+        #[cfg(all(feature = "tokio-comp", not(feature = "smol-comp")))]
+        {
+            Self::Tokio
+        }
+        #[cfg(all(feature = "smol-comp", not(feature = "tokio-comp")))]
+        {
+            Self::Smol
+        }
+        #[cfg(not(any(feature = "tokio-comp", feature = "smol-comp")))]
+        compile_error!("tokio-comp or smol-comp features required for aio feature");
     }
 
     #[must_use]
