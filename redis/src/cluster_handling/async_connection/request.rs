@@ -7,9 +7,9 @@ use std::{
     time::Duration,
 };
 
-use crate::errors::{RetryMethod, ServerError};
+use crate::errors::{RetryMethod, ServerError, ServerErrorKind};
 use crate::{
-    Cmd, RedisResult,
+    Cmd, ErrorKind, RedisResult,
     cluster_async::OperationTarget,
     cluster_handling::NodeAddress,
     cluster_handling::client::RetryParams,
@@ -155,6 +155,7 @@ impl ResultExpectation {
 
 pub(super) struct PendingRequest<C> {
     pub(super) retry: u32,
+    pub(super) ask_fallback_target: Option<NodeAddress>,
     pub(super) sender: ResultExpectation,
     pub(super) cmd: CmdArg<C>,
 }
@@ -222,7 +223,15 @@ pub(crate) fn choose_response<C>(
         }
         redirect_address(node, address)
     });
-    let can_retry = request.retry < retry_params.number_of_retries
+
+    // A redirect from the fallback back to the importer uses the retry already in progress.
+    let returns_to_ask_target = match (&target, request.ask_fallback_target.take()) {
+        (OperationTarget::Node { address }, Some(ask_target)) => {
+            address != &ask_target && redirect_target.as_ref() == Some(&ask_target)
+        }
+        _ => false,
+    };
+    let can_retry = (returns_to_ask_target || request.retry < retry_params.number_of_retries)
         && (!retry_params.redirects_only
             || (redirect_target.is_some()
                 && matches!(
@@ -244,7 +253,9 @@ pub(crate) fn choose_response<C>(
         };
     }
 
-    request.retry = request.retry.saturating_add(1);
+    if !returns_to_ask_target {
+        request.retry = request.retry.saturating_add(1);
+    }
 
     match (target, retry_method) {
         (OperationTarget::AddressNotFound, _) => {
@@ -313,7 +324,23 @@ pub(crate) fn choose_response<C>(
         }
 
         (_, RetryMethod::WaitAndRetry) => (
-            retry_or_send!(|request: PendingRequest<C>| {
+            retry_or_send!(|mut request: PendingRequest<C>| {
+                if let (
+                    ErrorKind::Server(ServerErrorKind::ClusterDown),
+                    CmdArg::Cmd {
+                        routing:
+                            InternalRoutingInfo::SingleNode(InternalSingleNodeRouting::Redirect {
+                                redirect: Redirect::Ask(address),
+                                ..
+                            }),
+                        ..
+                    },
+                ) = (err.kind(), &request.cmd)
+                {
+                    // The slot owner may serve the key again if migration stopped.
+                    request.ask_fallback_target = Some(address.clone());
+                    request.cmd.reset_routing();
+                }
                 Retry::AfterSleep {
                     sleep_duration: retry_params.wait_time_for_retry(request.retry),
                     request,
@@ -409,6 +436,7 @@ mod tests {
         (
             PendingRequest::<usize> {
                 retry,
+                ask_fallback_target: None,
                 sender: ResultExpectation::External(sender),
                 cmd: super::CmdArg::Cmd {
                     cmd: Arc::new(crate::cmd("foo")),

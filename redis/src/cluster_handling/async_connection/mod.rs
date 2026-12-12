@@ -603,6 +603,7 @@ where
                             (addr.clone(), receiver),
                             PendingRequest {
                                 retry: 0,
+                                ask_fallback_target: None,
                                 sender: request::ResultExpectation::External(sender),
                                 cmd: CmdArg::Cmd {
                                     cmd,
@@ -1209,6 +1210,7 @@ where
         for cmd in subscription_pipe.into_cmd_iter() {
             let request = PendingRequest {
                 retry: 0,
+                ask_fallback_target: None,
                 sender: request::ResultExpectation::Internal,
                 cmd: CmdArg::Cmd {
                     cmd: Arc::new(cmd),
@@ -1810,6 +1812,7 @@ where
 
         let _ = self.inner.pending_requests_tx.send(PendingRequest {
             retry: 0,
+            ask_fallback_target: None,
             sender,
             cmd,
         });
