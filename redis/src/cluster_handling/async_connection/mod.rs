@@ -849,7 +849,7 @@ where
                 epoch,
                 conn.req_packed_command(&cmd).await.map(Response::Single),
             ),
-            (epoch, Err(err)) => (OperationTarget::NotFound, epoch, Err(err)),
+            (epoch, Err((target, err))) => (target, epoch, Err(err)),
         }
     }
 
@@ -872,7 +872,7 @@ where
                     .map(Response::Multiple);
                 (addr.into(), epoch, result)
             }
-            (epoch, Err(err)) => (OperationTarget::NotFound, epoch, Err(err)),
+            (epoch, Err((target, err))) => (target, epoch, Err(err)),
         }
     }
 
@@ -897,20 +897,16 @@ where
         }
     }
 
-    /// Also returns the topology epoch of the slot map and connections the route was resolved by.
-    async fn get_connection(
-        &self,
-        route: InternalSingleNodeRouting<C>,
-    ) -> RedisResult<(NodeAddress, C)> {
+    async fn get_connection(&self, route: InternalSingleNodeRouting<C>) -> ConnectionLookup<C> {
         let route = match route {
             InternalSingleNodeRouting::Random => {
                 let guard = self.conn_lock.lock().unwrap();
-                return match get_random_connection(&guard.0) {
-                    Some((addr, conn)) => Ok((addr, conn)),
-                    None => {
-                        Err((ErrorKind::ClusterConnectionNotFound, "No connections found").into())
-                    }
-                };
+                return get_random_connection(&guard.0).ok_or_else(|| {
+                    (
+                        OperationTarget::NotFound,
+                        (ErrorKind::ClusterConnectionNotFound, "No connections found").into(),
+                    )
+                });
             }
             InternalSingleNodeRouting::SpecificNode(route) => route,
             InternalSingleNodeRouting::Connection { identifier, conn } => {
@@ -918,19 +914,37 @@ where
             }
             InternalSingleNodeRouting::Redirect { redirect, .. } => {
                 // redirected requests shouldn't use a random connection, so they have a separate codepath.
-                return self.get_redirected_connection(redirect).await;
+                return self
+                    .get_redirected_connection(redirect)
+                    .await
+                    .map_err(|err| (OperationTarget::NotFound, err));
             }
-            InternalSingleNodeRouting::ByAddress(address) => {
+            InternalSingleNodeRouting::ByAddress {
+                address,
+                from_caller,
+            } => {
                 let guard = self.conn_lock.lock().unwrap();
-                return match guard.0.get(&address).and_then(ConnState::connected) {
-                    Some(conn) => Ok((address, conn)),
-                    None => Err((
+                let target = match guard.0.get(&address) {
+                    Some(ConnState::Connected(conn)) => return Ok((address, conn.clone())),
+                    None if from_caller
+                        && guard
+                            .0
+                            .values()
+                            .any(|state| matches!(state, ConnState::Connected(_))) =>
+                    {
+                        OperationTarget::AddressNotFound
+                    }
+                    _ => OperationTarget::NotFound,
+                };
+                return Err((
+                    target,
+                    (
                         ErrorKind::ClusterConnectionNotFound,
                         "Requested connection not found",
                         address.to_string(),
                     )
-                        .into()),
-                };
+                        .into(),
+                ));
             }
         };
 
@@ -969,7 +983,10 @@ where
             return Ok((random_addr, random_conn));
         }
 
-        Err((ErrorKind::ClusterConnectionNotFound, "No connections found").into())
+        Err((
+            OperationTarget::NotFound,
+            (ErrorKind::ClusterConnectionNotFound, "No connections found").into(),
+        ))
     }
 
     /// `get_connection`, with the topology epoch read once the connection is found: a refresh that
@@ -977,7 +994,7 @@ where
     async fn get_connection_with_epoch(
         &self,
         route: InternalSingleNodeRouting<C>,
-    ) -> (u64, RedisResult<(NodeAddress, C)>) {
+    ) -> (u64, ConnectionLookup<C>) {
         let connection = self.get_connection(route).await;
         (self.topology_epoch.load(Ordering::Relaxed), connection)
     }
@@ -1195,7 +1212,11 @@ where
                 sender: request::ResultExpectation::Internal,
                 cmd: CmdArg::Cmd {
                     cmd: Arc::new(cmd),
-                    routing: InternalSingleNodeRouting::<C>::ByAddress(addr.clone()).into(),
+                    routing: InternalSingleNodeRouting::ByAddress {
+                        address: addr.clone(),
+                        from_caller: false,
+                    }
+                    .into(),
                 },
             };
             let _ = self
@@ -1317,9 +1338,11 @@ pub(crate) enum Response {
 #[derive(Debug)]
 enum OperationTarget {
     Node { address: NodeAddress },
+    AddressNotFound,
     NotFound,
     FanOut,
 }
+type ConnectionLookup<C> = Result<(NodeAddress, C), (OperationTarget, RedisError)>;
 // The `u64` is the topology epoch the request was routed under.
 type OperationResult = (OperationTarget, u64, Result<Response, RedisError>);
 

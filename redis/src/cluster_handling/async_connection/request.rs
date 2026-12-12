@@ -95,7 +95,10 @@ impl<C> CmdArg<C> {
             }
 
             if let InternalSingleNodeRouting::Connection { identifier, .. } = route {
-                *route = InternalSingleNodeRouting::ByAddress(std::mem::take(identifier));
+                *route = InternalSingleNodeRouting::ByAddress {
+                    address: std::mem::take(identifier),
+                    from_caller: false,
+                };
             }
         };
         match self {
@@ -244,6 +247,10 @@ pub(crate) fn choose_response<C>(
     request.retry = request.retry.saturating_add(1);
 
     match (target, retry_method) {
+        (OperationTarget::AddressNotFound, _) => {
+            request.sender.send(Err(err));
+            (None, PollFlushAction::None)
+        }
         (_, RetryMethod::ReconnectFromInitialConnections) => {
             let retry = retry_or_send!(|mut request: PendingRequest<C>| {
                 request.cmd.reset_routing();
